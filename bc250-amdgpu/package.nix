@@ -48,6 +48,7 @@ kernel.stdenv.mkDerivation {
     ./patches/0016-amdgpu-vkms-edid.patch
   ];
 
+  # External-module signing must match nixpkgs (kmodigest produces .ko.cer).
   kernelDev = kernel.dev;
   kernelVersion = kernel.modDirVersion;
   modulePath = "drivers/gpu/drm/amd/amdgpu";
@@ -62,8 +63,8 @@ kernel.stdenv.mkDerivation {
     cp "$builtKernel/.config" .
     cp "$kernelDev/vmlinux" .
 
-    make "-j$NIX_BUILD_CORES" modules_prepare
-    make "-j$NIX_BUILD_CORES" M=$modulePath modules
+    make "-j$NIX_BUILD_CORES" ${lib.escapeShellArgs kernel.commonMakeFlags} modules_prepare
+    make "-j$NIX_BUILD_CORES" ${lib.escapeShellArgs kernel.commonMakeFlags} M=$modulePath modules
 
     runHook postBuild
   '';
@@ -71,7 +72,7 @@ kernel.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
 
-    make \
+    make ${lib.escapeShellArgs kernel.commonMakeFlags} \
       INSTALL_MOD_PATH="$out" \
       XZ="xz -T$NIX_BUILD_CORES" \
       M="$modulePath" \
