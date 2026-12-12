@@ -5,6 +5,7 @@
   bison,
   python3,
   bc,
+  openssl,
   zlib,
 }:
 
@@ -19,6 +20,8 @@ kernel.stdenv.mkDerivation {
     bison
     python3
     bc
+    # scripts/sign-file is a host utility built during modules_prepare.
+    openssl
   ];
 
   # Required by resolve_btfids during modules_prepare. Without it,
