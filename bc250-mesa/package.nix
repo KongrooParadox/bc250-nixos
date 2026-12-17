@@ -13,6 +13,10 @@ mesa.overrideAttrs (prev: {
     ./patches/0005-bc250-fsr4-imageprep-texture.patch
     ./patches/0006-bc250-fsr4-resolution-variants.patch
     ./patches/0007-bc250-fsr4-production-defaults.patch
+    ./patches/0008-aco-precise-f16-conversion.patch
+    ./patches/0009-aco-precise-fma-overflow.patch
+    ./patches/0010-aco-lshl-add-carry.patch
+    ./patches/0011-aco-postra-mask-to-exec.patch
   ];
 
   meta = prev.meta // {
