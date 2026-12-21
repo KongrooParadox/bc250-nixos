@@ -25,6 +25,7 @@
     {
       # Expose the package outputs directly
       packages.${system} = {
+        bc250-kernel = pkgs.callPackage ./bc250-kernel/package.nix { };
         bc250-acpi-fix = bc250-acpi-fix;
         bc250-mesa = bc250-mesa;
         bc250-smu-oc = bc250-smu-oc;

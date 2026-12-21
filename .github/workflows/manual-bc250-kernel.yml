@@ -1,0 +1,66 @@
+name: Manual BC250 kernel build
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    if: >-
+      github.repository == 'KongrooParadox/bc250-nixos' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.label.name == 'build-bc250-kernel' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    concurrency:
+      group: bc250-kernel-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Report runner resources
+        run: |
+          git rev-parse HEAD
+          uname -m
+          nproc
+          free -h
+          df -h /
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Build locked kernel and validate all three outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /nix
+          kernel=.#bc250-kernel
+          drv=$(nix eval --no-update-lock-file --raw "$kernel.drvPath")
+          echo "Kernel derivation: $drv"
+          time nix build -L --no-update-lock-file --no-link "$kernel^out,modules,dev"
+          image=$(nix eval --raw "$kernel.out.outPath")
+          modules=$(nix eval --raw "$kernel.modules.outPath")
+          dev=$(nix eval --raw "$kernel.dev.outPath")
+          release=$(nix eval --raw "$kernel.modDirVersion")
+          config=$(nix build --no-update-lock-file --no-link --print-out-paths "$kernel.configfile")
+          grep -Fx CONFIG_HSA_AMD=y "$config"
+          for option in DRM_AMDGPU SENSORS_NCT6687 SENSORS_BC250_VRM SENSORS_BC250_MEMORY; do
+            grep -Fx "CONFIG_$option=m" "$config"
+          done
+          test -s "$image/bzImage"
+          for module in amdgpu nct6687 bc250_vrm bc250_memory; do
+            test "$(find "$modules/lib/modules/$release/kernel" -type f -name "$module.ko*" | wc -l)" -eq 1
+          done
+          symbols="$dev/lib/modules/$release/build/Module.symvers"
+          test -s "$symbols"
+          for symbol in zap_special_vma_range_batched tlb_gather_mmu_alloc tlb_finish_mmu_free; do
+            awk -v s="$symbol" '$2 == s { found=1 } END { exit !found }' "$symbols"
+          done
+          nix path-info --json "$image" "$modules" "$dev"
+      - name: Report remaining disk space
+        if: always()
+        run: df -h
