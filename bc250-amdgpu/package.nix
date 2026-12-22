@@ -32,7 +32,6 @@ kernel.stdenv.mkDerivation {
   # Numbered as in https://github.com/MastaG/linux-cachyos-bc250
   patches = [
     ./patches/0001-bc250-8core-telemetry-gpu-activity.patch
-    ./patches/0003-gfx1013-pasid-tlb-invalidation.patch
     ./patches/0004-gfx1013-compute-gfxoff-guard.patch
     ./patches/0005-bc250-kfd-flush-tlb-by-runlist.patch
     ./patches/0006-amdgpu-ttm-null-page-guard.patch
