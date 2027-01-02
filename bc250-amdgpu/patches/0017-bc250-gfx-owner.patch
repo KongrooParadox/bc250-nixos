@@ -1,0 +1,273 @@
+diff --git a/drivers/gpu/drm/amd/pm/amdgpu_pm.c b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+--- a/drivers/gpu/drm/amd/pm/amdgpu_pm.c
++++ b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+@@ -27,6 +27,9 @@
+ #include "amdgpu_drv.h"
+ #include "amdgpu_pm.h"
+ #include "amdgpu_dpm.h"
++#include <drm/drm_drv.h>
++#include "amdgpu_smu.h"
++#include "cyan_skillfish_ppt.h"
+ #include "atom.h"
+ #include <linux/pci.h>
+ #include <linux/hwmon.h>
+@@ -1752,6 +1755,71 @@
+ 	amdgpu_pm_put_access(adev);
+ 
+ 	return size;
++}
++
++static bool bc250_gfx_supported(struct amdgpu_device *adev)
++{
++	return adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++	       adev->pdev->device == 0x13fe && !amdgpu_sriov_vf(adev) &&
++	       amdgpu_ip_version(adev, MP1_HWIP, 0) == IP_VERSION(11, 0, 8) &&
++	       is_support_sw_smu(adev);
++}
++
++static int bc250_gfx_access(struct device *dev, const char *buf, size_t count, u32 *mhz)
++{
++	struct drm_device *ddev = dev_get_drvdata(dev);
++	struct amdgpu_device *adev = drm_to_adev(ddev);
++	int idx, ret;
++
++	if (!drm_dev_enter(ddev, &idx))
++		return -ENODEV;
++
++	ret = amdgpu_pm_get_access(adev);
++	if (ret)
++		goto exit;
++	if (!down_read_trylock(&adev->reset_domain->sem)) {
++		ret = -EBUSY;
++		goto put;
++	}
++
++	mutex_lock(&adev->pm.mutex);
++	ret = amdgpu_pm_dev_state_check(adev, false);
++	if (!ret) {
++		if (!bc250_gfx_supported(adev) || !adev->pm.dpm_enabled ||
++		    !adev->powerplay.pp_handle || adev->no_hw_access)
++			ret = -ENODEV;
++		else
++			ret = cyan_skillfish_gfx(adev->powerplay.pp_handle, buf, count, mhz);
++	}
++	mutex_unlock(&adev->pm.mutex);
++	up_read(&adev->reset_domain->sem);
++put:
++	amdgpu_pm_put_access(adev);
++exit:
++	drm_dev_exit(idx);
++	return ret;
++}
++
++static ssize_t amdgpu_get_bc250_gfx_v1(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	u32 mhz;
++	int ret = bc250_gfx_access(dev, NULL, 0, &mhz);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%u\n", mhz);
++}
++
++static ssize_t amdgpu_set_bc250_gfx_v1(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	int ret = bc250_gfx_access(dev, buf, count, NULL);
++
++	if (ret)
++		return ret;
++	return count;
+ }
+ 
+ /**
+@@ -2606,6 +2674,7 @@
+ 	AMDGPU_DEVICE_ATTR_RO(unique_id,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RW(thermal_throttling_logging,		ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RW(apu_thermal_cap,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
++	AMDGPU_DEVICE_ATTR(bc250_gfx_v1, 0600, ATTR_FLAG_BASIC),
+ 	AMDGPU_DEVICE_ATTR_RO(gpu_metrics,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RO(smartshift_apu_power,			ATTR_FLAG_BASIC,
+ 			      .attr_update = ss_power_attr_update),
+@@ -2689,6 +2758,9 @@
+ 			dev_attr->attr.mode &= ~S_IWUGO;
+ 			dev_attr->store = NULL;
+ 		}
++	} else if (DEVICE_ATTR_IS(bc250_gfx_v1)) {
++		if (!bc250_gfx_supported(adev))
++			*states = ATTR_STATE_UNSUPPORTED;
+ 	} else if (DEVICE_ATTR_IS(gpu_metrics)) {
+ 		if (gc_ver < IP_VERSION(9, 1, 0))
+ 			*states = ATTR_STATE_UNSUPPORTED;
+diff --git a/drivers/gpu/drm/amd/pm/inc/amdgpu_pm.h b/drivers/gpu/drm/amd/pm/inc/amdgpu_pm.h
+--- a/drivers/gpu/drm/amd/pm/inc/amdgpu_pm.h
++++ b/drivers/gpu/drm/amd/pm/inc/amdgpu_pm.h
+@@ -78,6 +78,7 @@
+ 	device_attr_id__smartshift_dgpu_power,
+ 	device_attr_id__smartshift_bias,
+ 	device_attr_id__pm_metrics,
++	device_attr_id__bc250_gfx_v1,
+ 	device_attr_id__count,
+ };
+ 
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h b/drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h
+--- a/drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h
++++ b/drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h
+@@ -585,6 +585,8 @@
+ #define SMU_MSG_FLAG_ASYNC	BIT(0) /* Async send - skip post-poll */
+ #define SMU_MSG_FLAG_LOCK_HELD	BIT(1) /* Caller holds ctl->lock */
+ #define SMU_MSG_FLAG_FORCE_READ_ARG	BIT(2)	/* force read smu arg from pmfw */
++
++#define SMU_MSG_FLAG_BC250_GFX	BIT(3) /* Require dispatch and clear the high argument */
+ 
+ /* smu_msg_ctl flags */
+ #define SMU_MSG_CTL_DEBUG_MAILBOX	BIT(0) /* Debug mailbox supported */
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/inc/smu_types.h b/drivers/gpu/drm/amd/pm/swsmu/inc/smu_types.h
+--- a/drivers/gpu/drm/amd/pm/swsmu/inc/smu_types.h
++++ b/drivers/gpu/drm/amd/pm/swsmu/inc/smu_types.h
+@@ -301,6 +301,8 @@
+ 	__SMU_DUMMY_MAP(SetSoftMaxFclk), \
+ 	__SMU_DUMMY_MAP(SetSoftMaxGl2clk), \
+ 	__SMU_DUMMY_MAP(SetSoftMinGl2clk), \
++	__SMU_DUMMY_MAP(ForceGfxFreq), \
++	__SMU_DUMMY_MAP(UnforceGfxFreq), \
+ 	__SMU_DUMMY_MAP(GetSystemMetricsVersion),
+ 
+ #undef __SMU_DUMMY_MAP
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.c
+@@ -342,6 +342,9 @@
+ 	MSG_MAP(TransferTableDram2Smu,          PPSMC_MSG_TransferTableDram2Smu,	0),
+ 	MSG_MAP(GetEnabledSmuFeatures,          PPSMC_MSG_GetEnabledSmuFeatures,	0),
+ 	MSG_MAP(RequestGfxclk,                  PPSMC_MSG_RequestGfxclk,		0),
++	MSG_MAP(GetGfxclkFrequency,             PPSMC_MSG_GetGfxFrequency,		0),
++	MSG_MAP(ForceGfxFreq,                   PPSMC_MSG_ForceGfxFreq,			0),
++	MSG_MAP(UnforceGfxFreq,                 PPSMC_MSG_UnForceGfxFreq,		0),
+ 	MSG_MAP(ForceGfxVid,                    PPSMC_MSG_ForceGfxVid,			0),
+ 	MSG_MAP(UnforceGfxVid,                  PPSMC_MSG_UnforceGfxVid,		0),
+ };
+@@ -894,6 +897,79 @@
+ 	return sizeof(struct gpu_metrics_v2_2);
+ }
+ 
++static int cyan_gfx_send(struct smu_context *smu, enum smu_message_type msg,
++			 u32 arg, u32 *reply)
++{
++	lockdep_assert_held(&smu->msg_ctl.lock);
++	return smu_cmn_send_smc_msg_with_params_ext(smu, msg, &arg, 1, reply, reply ? 1 : 0,
++			SMU_MSG_FLAG_LOCK_HELD | SMU_MSG_FLAG_BC250_GFX, 0);
++}
++
++/* The governor rounds to the nearest SVI2 VID, unlike the overdrive path. */
++static int cyan_gfx_point(const char *buf, size_t count, u32 *mhz, u32 *vid)
++{
++	char text[sizeof("0000 0000\n")];
++	char *mv_text = text, *freq_text;
++	u32 mv;
++
++	if (!count || count >= sizeof(text) || buf[count - 1] != '\n' ||
++	    memchr(buf, '\0', count))
++		return -EINVAL;
++	memcpy(text, buf, count - 1);
++	text[count - 1] = '\0';
++	freq_text = strsep(&mv_text, " ");
++	if (!mv_text || strspn(freq_text, "0123456789") != strlen(freq_text) ||
++	    strspn(mv_text, "0123456789") != strlen(mv_text) ||
++	    kstrtou32(freq_text, 10, mhz) || kstrtou32(mv_text, 10, &mv))
++		return -EINVAL;
++	if (*mhz < CYAN_SKILLFISH_SCLK_MIN || *mhz > CYAN_SKILLFISH_SCLK_MAX ||
++	    mv < CYAN_SKILLFISH_VDDC_MIN || mv > CYAN_SKILLFISH_VDDC_MAX)
++		return -ERANGE;
++
++	*vid = DIV_ROUND_CLOSEST((1550 - mv) * 4, 25);
++	return 0;
++}
++
++int cyan_skillfish_gfx(struct smu_context *smu, const char *buf, size_t count, u32 *reply)
++{
++	bool release = count == sizeof("release\n") - 1 && !memcmp(buf, "release\n", count);
++	u32 mhz = 0, vid = 0;
++	int ret;
++
++	if (!reply && !release) {
++		ret = cyan_gfx_point(buf, count, &mhz, &vid);
++		if (ret)
++			return ret;
++	}
++
++	/* Metrics exports and governor commands use the same MP1 mailbox. */
++	mutex_lock(&smu->msg_ctl.lock);
++	if (smu->smc_fw_state != SMU_FW_RUNTIME || !smu->pm_enabled ||
++	    smu->msg_ctl.message_map != cyan_skillfish_message_map) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (reply) {
++		ret = cyan_gfx_send(smu, SMU_MSG_GetGfxclkFrequency, 0, reply);
++		if (!ret && (*reply < CYAN_SKILLFISH_SCLK_MIN || *reply > CYAN_SKILLFISH_SCLK_MAX))
++			ret = -ERANGE;
++		goto out;
++	}
++
++	ret = cyan_gfx_send(smu, release ? SMU_MSG_UnforceGfxFreq : SMU_MSG_ForceGfxVid,
++			    vid, NULL);
++	if (ret)
++		goto out;
++	ret = cyan_gfx_send(smu, release ? SMU_MSG_UnforceGfxVid : SMU_MSG_ForceGfxFreq,
++			    mhz, NULL);
++	if (ret)
++		dev_err(smu->adev->dev, "BC250 GFX %s failed after first command (%d); state uncertain\n",
++			release ? "release" : "apply", ret);
++out:
++	mutex_unlock(&smu->msg_ctl.lock);
++	return ret;
++}
++
+ static int cyan_skillfish_od_edit_dpm_table(struct smu_context *smu,
+ 					enum PP_OD_DPM_TABLE_COMMAND type,
+ 					long input[], uint32_t size)
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.h b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.h
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.h
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/cyan_skillfish_ppt.h
+@@ -24,6 +24,7 @@
+ #ifndef __CYAN_SKILLFISH_PPT_H__
+ #define __CYAN_SKILLFISH_PPT_H__
+ 
++int cyan_skillfish_gfx(struct smu_context *smu, const char *buf, size_t count, u32 *reply);
+ extern void cyan_skillfish_set_ppt_funcs(struct smu_context *smu);
+ 
+ #endif
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c b/drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c
+@@ -322,6 +322,9 @@
+ 		arg = i < args->num_args ? args->args[i] : 0;
+ 		WREG32(cfg->arg_regs[i], arg);
+ 	}
++	/* BC250 queue 0 uses C2PMSG_82 and the adjacent C2PMSG_83. */
++	if (args->flags & SMU_MSG_FLAG_BC250_GFX)
++		WREG32(cfg->arg_regs[0] + 1, 0);
+ 	WREG32(cfg->msg_reg, index);
+ }
+ 
+@@ -469,7 +472,7 @@
+ 
+ 	/* Early exit if no HW access */
+ 	if (adev->no_hw_access)
+-		return 0;
++		return args->flags & SMU_MSG_FLAG_BC250_GFX ? -ENODEV : 0;
+ 
+ 	/* Message index translation */
+ 	if (args->msg >= SMU_MSG_MAX_COUNT || !ctl->message_map)
+@@ -488,7 +491,7 @@
+ 
+ 	/* VF filter - skip messages not valid for VF */
+ 	if (amdgpu_sriov_vf(adev) && !(msg_flags & SMU_MSG_VF_FLAG))
+-		return 0;
++		return args->flags & SMU_MSG_FLAG_BC250_GFX ? -ENODEV : 0;
+ 
+ 	if (!lock_held)
+ 		mutex_lock(&ctl->lock);
